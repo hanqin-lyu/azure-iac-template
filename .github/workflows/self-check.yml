@@ -1,4 +1,4 @@
-# Lints this template: the starter workflow (actionlint) and the bootstrap script (shellcheck).
+# Lints this template: the starter workflow (actionlint) and the bootstrap scripts (shellcheck).
 name: self-check
 on:
   pull_request:
@@ -10,7 +10,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: shellcheck -S warning bootstrap/bootstrap.sh
+      - uses: actions/checkout@v7
+      - run: shellcheck -S warning bootstrap/*.sh
       # SC2086 off: $BACKEND_CONFIG is unquoted on purpose; it must split into several -backend-config args.
       - run: pip install actionlint-py && SHELLCHECK_OPTS="-e SC2086" actionlint starter/.github/workflows/*.yml .github/workflows/*.yml

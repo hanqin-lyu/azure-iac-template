@@ -50,7 +50,7 @@ jobs:
     outputs:
       tf: ${{ steps.filter.outputs.tf }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: filter
@@ -73,9 +73,9 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CI_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_CI_TENANT_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.15.8"
           terraform_wrapper: false
@@ -94,17 +94,17 @@ jobs:
 
   checkov-scan:
     name: "Pre-deployment Security Scan (Checkov)"
-    if: github.event_name == 'pull_request'
+    # Skipped as a whole on docs-only PRs, so the Checkov image is not pulled.
+    if: github.event_name == 'pull_request' && needs.changes.outputs.tf == 'true'
     needs: changes
     runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run Checkov
-        if: needs.changes.outputs.tf == 'true'
         uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
@@ -124,8 +124,8 @@ jobs:
           skip_check: CKV_TF_1
 
       - name: Upload Checkov SARIF
-        uses: github/codeql-action/upload-sarif@v3
-        if: (success() || failure()) && needs.changes.outputs.tf == 'true'
+        uses: github/codeql-action/upload-sarif@v4
+        if: success() || failure()
         with:
           sarif_file: checkov-results.sarif
           category: checkov
@@ -135,7 +135,7 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Scans the checked-out files (not just the PR diff), so secrets already
       # in the repo are found too. Exit code 1 = leaks found.
@@ -147,6 +147,10 @@ jobs:
   terraform-plan:
     name: "Terraform Plan Preview"
     needs: [changes, fmt-and-validate, checkov-scan, secret-scan]
+    # always(): GitHub reports a skipped job as success, even a required one.
+    # Without it, a failed gate would skip this job and the PR could merge.
+    # The first step fails it instead. (Checkov "skipped" on docs-only PRs is fine.)
+    if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     # Same group as apply, so plan and apply never contend for the state lock.
     concurrency:
@@ -156,9 +160,15 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CI_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_CI_TENANT_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - name: All gates passed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          echo "A gate did not pass: ${{ join(needs.*.result, ', ') }}"
+          exit 1
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.15.8"
           terraform_wrapper: false
@@ -204,9 +214,9 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CD_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_CD_TENANT_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.15.8"
           terraform_wrapper: false
@@ -234,9 +244,9 @@ jobs:
       ARM_CLIENT_ID: ${{ secrets.AZURE_CD_CLIENT_ID }}
       ARM_TENANT_ID: ${{ secrets.AZURE_CD_TENANT_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: "1.15.8"
           terraform_wrapper: false

@@ -14,6 +14,7 @@ The Terraform-on-Azure pipeline I use for every lab, taken as-is from [project-S
 
 ```
 bootstrap/bootstrap.sh              one-time Azure setup per project (the owner runs it)
+bootstrap/teardown.sh               undo bootstrap at the end of a lab, after the pipeline's destroy
 starter/                            copy into a new repo
   .github/workflows/terraform.yml   the pipeline
   providers.tf                      azurerm + azapi, OIDC; backend holds only the key
@@ -32,6 +33,16 @@ starter/                            copy into a new repo
    It adds the federated credentials, the state container, the role assignments and the resource groups, then prints the GitHub secrets, variables and settings to add.
 3. Add the Terraform inputs the code needs as `TF_VAR_*` lines in the workflow's `env:` (variables for plain values, secrets for sensitive ones).
 4. Open the first PR. After CI has run once, protect `main`: require a PR and the "Terraform Plan Preview" check.
+
+## End of a lab
+
+1. Actions -> Terraform -> Run workflow -> `destroy`, and approve it.
+2. `bootstrap/teardown.sh` with the same `-r -p -c -d -g` as bootstrap. Add `--delete-rgs` only for resource groups no other project uses.
+3. Archive or delete the GitHub repo.
+
+## Tested
+
+End to end on 11 Dec 2026 in `iac-pipeline-smoke`: PR checks and plan; approved apply; a role assignment to Owner rejected by the RBAC condition (`AuthorizationFailed ... ABAC condition that is not fulfilled`); a docs-only PR skipping the heavy steps; approved destroy.
 
 ## Updating
 
