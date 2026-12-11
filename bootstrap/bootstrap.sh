@@ -1,45 +1,49 @@
 #!/usr/bin/env bash
-# One-time setup for a new Terraform-on-Azure project that uses the azure-iac-template workflows.
-# The owner runs this, signed in with `az login` as someone who can create app registrations
-# and role assignments. Safe to re-run: every step checks before it creates.
+# One-time Azure setup for a new project that uses starter/.github/workflows/terraform.yml.
+# Automates the "by hand" part of project-Sentinel-SOC's phase 0 checklist.
+# The owner runs this after `az login`. Safe to re-run: every step checks first.
 #
-# Creates:
-#   - the shared state account (only if missing) and one container per project
-#   - the lab resource group
-#   - 2 or 3 Entra app registrations with GitHub OIDC federated credentials, no secrets:
-#       <project>-gh-ci        PR checks and plan   Reader + state blob access
-#       <project>-gh-workload  apply/destroy        Contributor on the lab RG + state blob access
-#       <project>-gh-platform  policy layer         Resource Policy Contributor on the subscription + state blob access
-# Prints the GitHub variables and environments to set at the end; it does not touch GitHub.
+# Reuses the shared CI and CD identities (app registrations from project-IaC-Azconfig);
+# a repo only gets its own federated credentials, state container and role assignments.
+#
+#   CI identity  Reader on the subscription; Storage Blob Data Contributor on the
+#                project's state container (plan takes the state lease).
+#                Federated credential: <subject>:pull_request
+#   CD identity  On each project resource group only: Contributor, and Role Based
+#                Access Control Administrator that cannot assign Owner, UAA or RBAC
+#                Admin. Storage Blob Data Contributor on the state container.
+#                Federated credential: <subject>:environment:production-demo
+#
+# It changes nothing in GitHub; it prints the secrets, variables and settings to add.
 #
 # Usage:
-#   bootstrap/bootstrap.sh -r hanqin-lyu/project-x -p projx -g rg-projx-aue \
-#       [-l australiaeast] [-s <state storage account>] [-S rg-tfstate] [--no-platform]
+#   bootstrap/bootstrap.sh -r hanqin-lyu/<repo> -p <project> -c <CI app id> -d <CD app id> \
+#       -g <rg> [-g <rg> ...] [-P Microsoft.Network,Microsoft.Compute] \
+#       [-l australiaeast] [-S rg-tfstate] [-s <state storage account>]
 set -euo pipefail
 
-LOCATION="australiaeast"
-STATE_RG="rg-tfstate"
-STATE_SA=""
-PLATFORM=1
-REPO="" PROJECT="" LAB_RG=""
+LOCATION="australiaeast"; STATE_RG="rg-tfstate"; STATE_SA=""; PROVIDERS=""
+REPO=""; PROJECT=""; CI_APP=""; CD_APP=""; RGS=()
+ENV_NAME="production-demo"
 
-usage() { sed -n '2,20p' "$0"; exit 1; }
+usage() { sed -n '2,24p' "$0"; exit 1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -r) REPO="$2"; shift 2 ;;
     -p) PROJECT="$2"; shift 2 ;;
-    -g) LAB_RG="$2"; shift 2 ;;
+    -c) CI_APP="$2"; shift 2 ;;
+    -d) CD_APP="$2"; shift 2 ;;
+    -g) RGS+=("$2"); shift 2 ;;
+    -P) PROVIDERS="$2"; shift 2 ;;
     -l) LOCATION="$2"; shift 2 ;;
-    -s) STATE_SA="$2"; shift 2 ;;
     -S) STATE_RG="$2"; shift 2 ;;
-    --no-platform) PLATFORM=0; shift ;;
+    -s) STATE_SA="$2"; shift 2 ;;
     *) usage ;;
   esac
 done
-[[ -n "$REPO" && -n "$PROJECT" && -n "$LAB_RG" ]] || usage
-[[ "$PROJECT" =~ ^[a-z0-9-]{3,40}$ ]] || { echo "project: 3-40 chars, lowercase letters, digits, hyphens" >&2; exit 1; }
+[[ -n "$REPO" && -n "$PROJECT" && -n "$CI_APP" && -n "$CD_APP" && ${#RGS[@]} -gt 0 ]] || usage
+[[ "$PROJECT" =~ ^[a-z0-9-]{3,50}$ ]] || { echo "project: 3-50 chars, lowercase letters, digits, hyphens" >&2; exit 1; }
 command -v az >/dev/null || { echo "az CLI not found" >&2; exit 1; }
-
 log() { printf '\n== %s\n' "$*"; }
 
 SUB_ID=$(az account show --query id -o tsv)
@@ -47,116 +51,114 @@ TENANT_ID=$(az account show --query tenantId -o tsv)
 log "Subscription $(az account show --query name -o tsv) ($SUB_ID)"
 read -r -p "Continue in this subscription? [y/N] " ok; [[ "$ok" == [yY] ]] || exit 1
 
-# ---------------------------------------------------------------- GitHub subject format
-# Repos created on/after 2026-07-15 (or opted in) use immutable subjects:
+# ---------------------------------------------------------------- GitHub subject
+# Repos created on/after 2026-07-15 (or opted in) send immutable subjects:
 #   repo:OWNER@OWNER_ID/REPO@REPO_ID:...   older repos: repo:OWNER/REPO:...
+# The portal's GitHub template only builds the old form, which is why it failed
+# with AADSTS700213 for project-Sentinel-SOC.
 log "GitHub repo $REPO"
-REPO_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO") || { echo "Cannot read $REPO from the GitHub API (does it exist and is it public? If private, set GH_TOKEN and use gh api)." >&2; exit 1; }
+REPO_JSON=$(curl -fsSL "https://api.github.com/repos/$REPO") || {
+  echo "Cannot read $REPO from the GitHub API. For a private repo: gh api repos/$REPO, then set SUBJECT_FORMAT." >&2; exit 1; }
 read -r OWNER_ID REPO_ID CREATED < <(python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["owner"]["id"],d["id"],d["created_at"][:10])' <<<"$REPO_JSON")
 OWNER=${REPO%%/*}; NAME=${REPO##*/}
-if [[ "${SUBJECT_FORMAT:-auto}" == "immutable" || ( "${SUBJECT_FORMAT:-auto}" == "auto" && "$CREATED" > "2026-07-14" ) ]]; then
-  SUBJ_PREFIX="repo:${OWNER}@${OWNER_ID}/${NAME}@${REPO_ID}"
+FORMAT=${SUBJECT_FORMAT:-auto}
+if [[ "$FORMAT" == "immutable" || ( "$FORMAT" == "auto" && "$CREATED" > "2026-07-14" ) ]]; then
+  SUBJ="repo:${OWNER}@${OWNER_ID}/${NAME}@${REPO_ID}"
 else
-  SUBJ_PREFIX="repo:${OWNER}/${NAME}"
+  SUBJ="repo:${OWNER}/${NAME}"
 fi
-echo "created $CREATED -> subject prefix $SUBJ_PREFIX (override with SUBJECT_FORMAT=immutable|name)"
+echo "repo created $CREATED -> subject prefix $SUBJ (override: SUBJECT_FORMAT=immutable|name)"
 
-# ---------------------------------------------------------------- state
-log "State: $STATE_RG"
-az group create -n "$STATE_RG" -l "$LOCATION" -o none
-if [[ -z "$STATE_SA" ]]; then
-  STATE_SA=$(az storage account list -g "$STATE_RG" --query '[0].name' -o tsv)
-fi
-if [[ -z "$STATE_SA" ]]; then
-  STATE_SA="sttfstate$(tr -dc 'a-z0-9' </dev/urandom | head -c 8)"
-  echo "creating state account $STATE_SA"
-  az storage account create -n "$STATE_SA" -g "$STATE_RG" -l "$LOCATION" \
-    --sku Standard_LRS --kind StorageV2 --min-tls-version TLS1_2 \
-    --allow-blob-public-access false --allow-shared-key-access false -o none
-  az storage account blob-service-properties update -n "$STATE_SA" -g "$STATE_RG" \
-    --enable-versioning true --enable-delete-retention true --delete-retention-days 14 -o none
-fi
-SA_ID=$(az storage account show -n "$STATE_SA" -g "$STATE_RG" --query id -o tsv)
-CONTAINER="tfstate-$PROJECT"
-ME=$(az ad signed-in-user show --query id -o tsv)
-# Data-plane access for the person running this, so the container can be created with Entra auth.
-az role assignment create --assignee-object-id "$ME" --assignee-principal-type User \
-  --role "Storage Blob Data Contributor" --scope "$SA_ID" -o none 2>/dev/null || true
-for i in 1 2 3 4 5 6; do
-  az storage container create -n "$CONTAINER" --account-name "$STATE_SA" --auth-mode login -o none 2>/dev/null && break
-  echo "waiting for the data-plane role to take effect ($i/6)…"; sleep 20
-done
-az storage container show -n "$CONTAINER" --account-name "$STATE_SA" --auth-mode login -o none
-CONTAINER_SCOPE="$SA_ID/blobServices/default/containers/$CONTAINER"
-echo "container $CONTAINER ready"
+# ---------------------------------------------------------------- identities exist?
+CI_SP=$(az ad sp show --id "$CI_APP" --query id -o tsv)
+CD_SP=$(az ad sp show --id "$CD_APP" --query id -o tsv)
+echo "CI: $(az ad app show --id "$CI_APP" --query displayName -o tsv)   CD: $(az ad app show --id "$CD_APP" --query displayName -o tsv)"
 
-# ---------------------------------------------------------------- lab resource group
-log "Lab resource group: $LAB_RG"
-az group create -n "$LAB_RG" -l "$LOCATION" --tags ManagedBy=terraform -o none
-RG_SCOPE="/subscriptions/$SUB_ID/resourceGroups/$LAB_RG"
-
-# ---------------------------------------------------------------- identities
-ensure_app() { # name -> prints appId; also ensures a service principal
-  local name="$1" app
-  app=$(az ad app list --display-name "$name" --query '[0].appId' -o tsv)
-  [[ -n "$app" ]] || app=$(az ad app create --display-name "$name" --query appId -o tsv)
-  az ad sp show --id "$app" -o none 2>/dev/null || az ad sp create --id "$app" -o none
-  echo "$app"
-}
-ensure_fic() { # appId credName subjectSuffix
-  local app="$1" cname="$2" subject="$SUBJ_PREFIX:$3"
-  if az ad app federated-credential list --id "$app" --query "[?name=='$cname'] | [0].name" -o tsv | grep -q .; then
-    echo "  federated credential $cname exists"
+ensure_fic() { # appId credName subject
+  if az ad app federated-credential list --id "$1" --query "[?name=='$2'] | [0].name" -o tsv | grep -q .; then
+    echo "  federated credential $2 exists"
   else
-    az ad app federated-credential create --id "$app" -o none --parameters "{\"name\":\"$cname\",\"issuer\":\"https://token.actions.githubusercontent.com\",\"subject\":\"$subject\",\"audiences\":[\"api://AzureADTokenExchange\"]}"
-    echo "  federated credential $cname -> $subject"
+    az ad app federated-credential create --id "$1" -o none --parameters \
+      "{\"name\":\"$2\",\"issuer\":\"https://token.actions.githubusercontent.com\",\"subject\":\"$3\",\"audiences\":[\"api://AzureADTokenExchange\"]}"
+    echo "  federated credential $2 -> $3"
   fi
 }
-grant() { # appId role scope
-  local sp; sp=$(az ad sp show --id "$1" --query id -o tsv)
+grant() { # principalObjectId role scope [condition]
+  local args=(--assignee-object-id "$1" --assignee-principal-type ServicePrincipal --role "$2" --scope "$3" -o none)
+  [[ -n "${4:-}" ]] && args+=(--condition "$4" --condition-version 2.0)
+  if az role assignment list --assignee "$1" --role "$2" --scope "$3" --query '[0].id' -o tsv | grep -q .; then
+    echo "  $2 @ ${3##*/} exists"; return
+  fi
   for i in 1 2 3 4 5; do
-    az role assignment create --assignee-object-id "$sp" --assignee-principal-type ServicePrincipal \
-      --role "$2" --scope "$3" -o none 2>/dev/null && { echo "  $2 @ ${3##*/providers/}"; return; }
-    sleep 15
+    az role assignment create "${args[@]}" 2>/dev/null && { echo "  $2 @ ${3##*/}"; return; }
+    echo "  retrying ($i/5)…"; sleep 15
   done
   echo "  FAILED: $2 @ $3" >&2; return 1
 }
 
-log "Identity: $PROJECT-gh-ci (PR checks, read only)"
-CI_ID=$(ensure_app "$PROJECT-gh-ci")
-ensure_fic "$CI_ID" "github-pull-request" "pull_request"
-if [[ $PLATFORM == 1 ]]; then grant "$CI_ID" "Reader" "/subscriptions/$SUB_ID"; else grant "$CI_ID" "Reader" "$RG_SCOPE"; fi
-grant "$CI_ID" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"   # plan takes the state lease
+log "Federated credentials"
+ensure_fic "$CI_APP" "gh-$NAME-pull-request" "$SUBJ:pull_request"
+ensure_fic "$CD_APP" "gh-$NAME-$ENV_NAME" "$SUBJ:environment:$ENV_NAME"
 
-log "Identity: $PROJECT-gh-workload (apply and destroy, lab RG only)"
-WL_ID=$(ensure_app "$PROJECT-gh-workload")
-ensure_fic "$WL_ID" "github-env-workload" "environment:workload"
-grant "$WL_ID" "Contributor" "$RG_SCOPE"
-grant "$WL_ID" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
+# ---------------------------------------------------------------- state container
+log "State: $STATE_RG"
+[[ -n "$STATE_SA" ]] || STATE_SA=$(az storage account list -g "$STATE_RG" --query '[0].name' -o tsv)
+[[ -n "$STATE_SA" ]] || { echo "No storage account in $STATE_RG; pass -s" >&2; exit 1; }
+SA_ID=$(az storage account show -n "$STATE_SA" -g "$STATE_RG" --query id -o tsv)
+CONTAINER="tfstate-$PROJECT"
+ME=$(az ad signed-in-user show --query id -o tsv)
+az role assignment create --assignee-object-id "$ME" --assignee-principal-type User \
+  --role "Storage Blob Data Contributor" --scope "$SA_ID" -o none 2>/dev/null || true
+for i in 1 2 3 4 5 6; do
+  az storage container create -n "$CONTAINER" --account-name "$STATE_SA" --auth-mode login -o none 2>/dev/null && break
+  echo "  waiting for data-plane access ($i/6)…"; sleep 20
+done
+az storage container show -n "$CONTAINER" --account-name "$STATE_SA" --auth-mode login -o none
+echo "  container $CONTAINER in $STATE_SA"
+CONTAINER_SCOPE="$SA_ID/blobServices/default/containers/$CONTAINER"
+grant "$CI_SP" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
+grant "$CD_SP" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
 
-if [[ $PLATFORM == 1 ]]; then
-  log "Identity: $PROJECT-gh-platform (Azure Policy, subscription)"
-  PF_ID=$(ensure_app "$PROJECT-gh-platform")
-  ensure_fic "$PF_ID" "github-env-platform" "environment:platform"
-  grant "$PF_ID" "Resource Policy Contributor" "/subscriptions/$SUB_ID"
-  grant "$PF_ID" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
+# ---------------------------------------------------------------- roles
+log "CI: Reader on the subscription"
+grant "$CI_SP" "Reader" "/subscriptions/$SUB_ID"
+
+# RBAC Admin, but never Owner (8e3af657…), User Access Administrator (18d7d88d…)
+# or RBAC Administrator (f58310d9…). Condition from Microsoft Learn,
+# "Allow most roles, but don't allow others to assign roles".
+NOPRIV='{8e3af657-a8ff-443c-a75c-2fe8c4bcb635, f58310d9-a9f6-439a-9e8d-f62e7b41a168, 18d7d88d-d35e-4fb5-a5c3-7773c20a72d9}'
+COND="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAllValues:GuidNotEquals $NOPRIV)) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAllValues:GuidNotEquals $NOPRIV))"
+for rg in "${RGS[@]}"; do
+  log "Resource group $rg (Terraform looks it up as a data source)"
+  az group show -n "$rg" -o none 2>/dev/null || az group create -n "$rg" -l "$LOCATION" -o none
+  scope="/subscriptions/$SUB_ID/resourceGroups/$rg"
+  grant "$CD_SP" "Contributor" "$scope"
+  grant "$CD_SP" "Role Based Access Control Administrator" "$scope" "$COND"
+done
+
+# ---------------------------------------------------------------- resource providers
+if [[ -n "$PROVIDERS" ]]; then
+  log "Resource providers (the pipeline has no subscription rights to register them)"
+  IFS=',' read -ra PS <<<"$PROVIDERS"
+  for p in "${PS[@]}"; do az provider register -n "$p" -o none; echo "  $p"; done
 fi
 
-# ---------------------------------------------------------------- what to set in GitHub
-log "Done. Set these in GitHub ($REPO). None of them is a secret."
+# ---------------------------------------------------------------- GitHub
+log "Done in Azure. Now in GitHub ($REPO):"
 cat <<OUT
-gh variable set AZURE_TENANT_ID       -R $REPO -b $TENANT_ID
-gh variable set AZURE_SUBSCRIPTION_ID -R $REPO -b $SUB_ID
-gh variable set AZURE_CI_CLIENT_ID    -R $REPO -b $CI_ID
-gh variable set AZURE_WORKLOAD_CLIENT_ID -R $REPO -b $WL_ID
-gh variable set TFSTATE_RG            -R $REPO -b $STATE_RG
-gh variable set TFSTATE_ACCOUNT       -R $REPO -b $STATE_SA
-gh variable set TFSTATE_CONTAINER     -R $REPO -b $CONTAINER
-gh variable set PROJECT_NAME          -R $REPO -b $PROJECT      # typed to confirm a destroy
-OUT
-[[ $PLATFORM == 1 ]] && echo "gh variable set AZURE_PLATFORM_CLIENT_ID -R $REPO -b $PF_ID"
-cat <<OUT
-
-Environments (Settings -> Environments): create "workload"$( [[ $PLATFORM == 1 ]] && echo ' and "platform"' ),
-each with yourself as a Required reviewer and deployment branches limited to main.
+1. Settings -> Environments -> New "$ENV_NAME": yourself as Required reviewer,
+   "Prevent self-review" off, Deployment branches limited to main. Then:
+     gh secret set AZURE_CD_CLIENT_ID --env $ENV_NAME -R $REPO -b $CD_APP
+     gh secret set AZURE_CD_TENANT_ID --env $ENV_NAME -R $REPO -b $TENANT_ID
+   (no repository secrets with these names)
+2. Repository secrets (used by the PR jobs, outside the environment):
+     gh secret set AZURE_SUBSCRIPTION_ID -R $REPO -b $SUB_ID
+     gh secret set AZURE_CI_CLIENT_ID    -R $REPO -b $CI_APP
+     gh secret set AZURE_CI_TENANT_ID    -R $REPO -b $TENANT_ID
+3. Variables:
+     gh variable set TFSTATE_RESOURCE_GROUP  -R $REPO -b $STATE_RG
+     gh variable set TFSTATE_STORAGE_ACCOUNT -R $REPO -b $STATE_SA
+     gh variable set TFSTATE_CONTAINER       -R $REPO -b $CONTAINER
+4. After the first PR has run CI once: branch protection on main, require a PR
+   (no required approvals) and the status check "Terraform Plan Preview".
 OUT

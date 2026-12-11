@@ -1,15 +1,28 @@
-# Rules for AI agents (<project>)
+# Project: <project name>
+
+<One or two sentences: what this lab builds and what it proves.> The owner reads every change as a diff in VS Code and commits it himself.
+
+## Hard rules (do not break, even if asked in passing)
+
+1. **Never commit, push, stage, reset, clean or rebase.** Edit files only. The owner reviews the diff and commits.
+2. **Never run `terraform apply`, `destroy`, `import` or `state`.** Apply runs only in GitHub Actions, after the owner approves the `production-demo` environment. The one exception is `governance/`, which the owner applies by hand after `az login`; never run it yourself. Allowed locally: `terraform fmt`, `terraform init -backend=false`, `terraform validate`. Do not run `terraform plan`; the PR's CI job posts the plan, and the owner pastes it.
+3. **No Azure changes.** Do not run `az login`, and do not run any `az` command that creates, updates or deletes anything. Read-only `az ... show/list` is fine only if the owner is already logged in.
+4. **No secrets.** Do not read or write `terraform.tfvars`, `*.tfstate`, `.env`, keys or `*.parameters.local.json`. Terraform inputs come from GitHub secrets and variables (`TF_VAR_*` in the workflow), never from files. Never put a subscription ID, tenant ID or key in a file.
+5. **Never invent results.** Metrics, timestamps and screenshots come from real runs. Until then use `[placeholders]`.
+
+## Keep it simple
+
+- No variables, options or files "for later". If a value is not set by the owner, hard-code it.
+- Everything is Terraform. Use an Azure Verified Module (AVM) where one exists, pinned to an exact version, with `enable_telemetry = false`; otherwise use the native `azurerm` resource.
+- One root module at the repo root with one state (`providers.tf`, `variables.tf`, `outputs.tf`, plus one file per area). The only separate root is `governance/` (control plane, own state, outside the pipeline).
+- Resource groups are made by `bootstrap.sh` and looked up with data sources. The CD identity has Contributor and a restricted RBAC Administrator on those groups only; anything subscription-level goes in `governance/`.
 
 ## Layout
-- `01-platform-policy/` — Azure Policy, the security team's layer. Do not edit unless asked.
-- `02-workload/` — workload Terraform; the normal place to work.
-- `.github/workflows/` — calls the shared pipeline in `hanqin-lyu/azure-iac-template`. Do not change without being asked.
 
-## How changes reach Azure
-Every change goes through a PR: checks and plan run on the PR, apply runs after merge and a human approval in the `workload` / `platform` environment. This machine holds no Azure credentials, on purpose.
+- `.github/workflows/terraform.yml`: one pipeline (PR, CI identity: fmt, validate, Checkov, gitleaks, plan; merge to main, CD identity: apply after the owner approves `production-demo`; manual destroy, same gate)
+- `governance/`: policy and exemptions; applied by hand by the owner
+- `README.md`: the whole design. Record notable design changes in its Design notes.
 
-## How to work
-- Before proposing a change, in the layer you touched: `terraform fmt -check`, `terraform validate` (after `terraform init -backend=false`), `checkov -d .`.
-- AVM modules are not native resources: read the module's `variables.tf` for input names; don't guess.
-- No secrets in code or tfvars: use `random_password` plus Key Vault, or variables the pipeline supplies.
-- Keep PRs small; say which Checkov findings were added or removed.
+## Writing
+
+- Repo files are in English, short and plain. The owner writes to you in Chinese; reply in Chinese.
