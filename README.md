@@ -3,7 +3,7 @@
 The Terraform-on-Azure pipeline I use for every lab, taken as-is from [project-Sentinel-SOC](https://github.com/hanqin-lyu/project-Sentinel-SOC), where it runs in practice. A new project copies `starter/`, runs `bootstrap/bootstrap.sh` once, and gets the same pipeline:
 
 - **No secrets.** GitHub Actions signs in to Azure with OIDC workload identity federation; nothing long-lived exists to leak.
-- **2 shared identities, used per job.** The CI identity (Reader) runs the PR checks; the CD identity (Contributor and a restricted RBAC Administrator, on the project's resource groups only) applies. Each new repo only gets its own federated credentials.
+- **2 shared identities, used per job.** The CI identity (Reader on the project's resource groups) runs the PR checks; the CD identity (Contributor and a restricted RBAC Administrator, on the project's resource groups only) applies. Each new repo only gets its own federated credentials.
 - **The CD identity only exists after approval.** Its IDs are environment secrets of `production-demo`, and its federated credential only matches that environment. Nothing applies until I approve the deployment.
 - **4 checks on every PR.** fmt and validate, Checkov (Terraform and secrets, results in Code scanning), gitleaks over the whole working tree, then plan, with the plan in the job summary. "Terraform Plan Preview" is a required check; a `changes` job skips the heavy steps on docs-only PRs so the check still reports.
 - **Apply on merge, destroy by hand.** Merging Terraform changes to `main` requests an apply; Actions -> Terraform -> Run workflow -> `destroy` removes the billable resources. Both wait for approval and share one state lock.

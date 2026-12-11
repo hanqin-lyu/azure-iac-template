@@ -6,8 +6,8 @@
 # Reuses the shared CI and CD identities (app registrations from project-IaC-Azconfig);
 # a repo only gets its own federated credentials, state container and role assignments.
 #
-#   CI identity  Reader on the subscription; Storage Blob Data Contributor on the
-#                project's state container (plan takes the state lease).
+#   CI identity  Reader on each project resource group only; Storage Blob Data
+#                Contributor on the project's state container (plan takes the lease).
 #                Federated credential: <subject>:pull_request
 #   CD identity  On each project resource group only: Contributor, and Role Based
 #                Access Control Administrator that cannot assign Owner, UAA or RBAC
@@ -120,9 +120,6 @@ grant "$CI_SP" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
 grant "$CD_SP" "Storage Blob Data Contributor" "$CONTAINER_SCOPE"
 
 # ---------------------------------------------------------------- roles
-log "CI: Reader on the subscription"
-grant "$CI_SP" "Reader" "/subscriptions/$SUB_ID"
-
 # RBAC Admin, but never Owner (8e3af657…), User Access Administrator (18d7d88d…)
 # or RBAC Administrator (f58310d9…). Condition from Microsoft Learn,
 # "Allow most roles, but don't allow others to assign roles".
@@ -132,6 +129,7 @@ for rg in "${RGS[@]}"; do
   log "Resource group $rg (Terraform looks it up as a data source)"
   az group show -n "$rg" -o none 2>/dev/null || az group create -n "$rg" -l "$LOCATION" -o none
   scope="/subscriptions/$SUB_ID/resourceGroups/$rg"
+  grant "$CI_SP" "Reader" "$scope"
   grant "$CD_SP" "Contributor" "$scope"
   grant "$CD_SP" "Role Based Access Control Administrator" "$scope" "$COND"
 done
