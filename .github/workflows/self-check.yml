@@ -1,0 +1,16 @@
+# Lints this template itself: workflows (actionlint) and the bootstrap script (shellcheck).
+name: self-check
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: shellcheck -S warning bootstrap/bootstrap.sh
+      - run: pip install actionlint-py && actionlint .github/workflows/*.yml starter/.github/workflows/*.yml

@@ -1,0 +1,52 @@
+# Reusable: apply (or destroy) one Terraform layer behind a GitHub environment with required reviewers.
+# The environment name is part of the OIDC subject, so it must match the federated credential
+# bootstrap created ("workload" or "platform").
+# Caller job needs: permissions { contents: read, id-token: write }.
+name: tf-apply
+
+on:
+  workflow_call:
+    inputs:
+      working-directory: { type: string, required: true }
+      state-key:         { type: string, required: true }
+      environment:       { type: string, required: true, description: "workload or platform" }
+      client-id-var:     { type: string, required: true, description: "name of the repo variable holding this layer's client ID" }
+      destroy:           { type: boolean, required: false, default: false }
+      tfvars:            { type: string, required: false, default: "" }
+      terraform-version: { type: string, required: false, default: "latest" }
+
+jobs:
+  apply:
+    name: ${{ inputs.destroy && 'destroy' || 'apply' }} ${{ inputs.working-directory }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency: { group: "tfstate-${{ github.repository }}-${{ inputs.state-key }}", cancel-in-progress: false }
+    defaults: { run: { shell: bash, working-directory: "${{ inputs.working-directory }}" } }  # explicit bash = -eo pipefail, so a failed plan is not hidden by tee
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars[inputs.client-id-var] }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: hashicorp/setup-terraform@v4
+        with: { terraform_version: "${{ inputs.terraform-version }}", terraform_wrapper: false }
+      - if: ${{ inputs.tfvars != '' }}
+        run: printf '%s\n' "$TFVARS" > ci.auto.tfvars
+        env: { TFVARS: "${{ inputs.tfvars }}" }
+      - name: init
+        run: >
+          terraform init -input=false
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RG }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_ACCOUNT }}"
+          -backend-config="container_name=${{ vars.TFSTATE_CONTAINER }}"
+          -backend-config="key=${{ inputs.state-key }}"
+      - name: plan
+        run: terraform plan -input=false -lock-timeout=5m -no-color ${{ inputs.destroy && '-destroy' || '' }} -out=tfplan | tee plan.txt
+      - name: apply the reviewed plan
+        run: terraform apply -input=false -lock-timeout=5m tfplan
+      - if: always()
+        run: |
+          { echo '```'; tail -c 60000 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
